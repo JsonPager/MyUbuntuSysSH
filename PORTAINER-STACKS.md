@@ -16,6 +16,8 @@
 
 `bark.yml` 依赖外部 `mynet` 网络及其中的静态 IPv4/IPv6 地址；宿主端口绑定 `127.0.0.1:38080`，沿用模板本身的访问范围。
 
+`xray.yml` 使用外部双栈网络 `mynet`，发布 TCP `9999`。部署前在目标 Docker 宿主机执行 `sudo bash stacks/xray/init-config.sh`，脚本用 OpenSSL 生成私钥和 Short ID，并生成客户端 UUID，写入 `/opt/dockerservice/xray_conf/config.json`。默认 `dest` 和 `serverNames` 使用示例域名 `www.example.com`，可在宿主机配置里替换。已有配置会保留，其监听端口需与 Stack 的容器端口一致。
+
 已有同名 Stack 时停止，不覆盖、不重建、不删除已有资源；在 Portainer 页面管理已有 Stack。如果接口超时或等待超过 10 分钟，后台部署可能仍在进行，应先查看页面再决定下一步。Portainer 2.41 起创建可能异步执行，因此脚本轮询 Stack 状态：Active 才报告完成，Error / Inactive / 未知状态会明确报错，并核对 Portainer 保存的 YAML。Active 不代表所有容器健康检查已通过。
 
 登录密码仅在本次认证期间写入 root 专属临时目录的 0600 文件，生成 JSON 请求后清理；登录完成立即删除密码请求和登录响应。JWT 通过认证头文件交给 curl，不把密码或 JWT 放在进程参数、环境变量或日志中。同次 sysenv 会话的 JWT 放在 `/run` 下独立的 root 专属临时目录（0700，文件 0600），会话结束删除；不缓存密码。直接单独运行部署脚本时仍在该次调用结束后清除凭据。SIGKILL 无法执行清理，异常残留仅 root 可读，系统重启后 `/run` 中的临时缓存也会消失。不要把凭据发到聊天或写入 Git。不跟随 Portainer API 重定向。明文 HTTP 仅允许回环地址；远程服务使用 HTTPS。curl / jq 是依赖；缺少 jq 时可选择仅安装 jq，不自动执行系统更新。

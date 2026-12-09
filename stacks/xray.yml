@@ -1,8 +1,21 @@
+version: "3"
 services:
   xray:
-    image: ghcr.io/xtls/xray-core:latest
-    container_name: xray
     restart: always
-    network_mode: host
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      mynet:
+        ipv4_address: 192.168.0.18
+        ipv6_address: f602:fa3f:0:0::18
+    ports:
+      - "9999:9999"
+    container_name: xray
     volumes:
-      - /opt/dockerservice/xray_conf/:/usr/local/etc/xray/
+      - /opt/dockerservice/xray_conf/:/usr/local/etc/xray
+    image: ghcr.io/xtls/xray-core:26.11.9
+networks:
+  mynet:
+    external: true
+    name: mynet
