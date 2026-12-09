@@ -16,7 +16,9 @@
 
 `bark.yml` 依赖外部 `mynet` 网络及其中的静态 IPv4/IPv6 地址；宿主端口绑定 `127.0.0.1:38080`，沿用模板本身的访问范围。
 
-`xray.yml` 使用外部双栈网络 `mynet`，发布 TCP `9999`。部署时 `xray-init` 会在目标 Docker 宿主机生成 `/opt/dockerservice/xray_conf/config.json`，完成后 Xray 才启动。默认使用 `www.example.com` 和现场生成的私钥、客户端 UUID、Short ID。已有配置会保留，其监听端口需与 Stack 的容器端口一致。已经部署旧版模板的 Stack 可在 Portainer 的 Editor 中粘贴新版并重新部署，也可在宿主机用 `sudo bash stacks/xray/init-config.sh` 手动生成默认配置。
+`xray.yml` 使用外部双栈网络 `mynet`，发布 TCP `9999`。安装 Stack 后，在目标 Docker 宿主机执行 `sudo bash stacks/xray/init-config.sh`，把仓库中的 [默认 config.json](stacks/xray/default/config.json) 复制到 `/opt/dockerservice/xray_conf/config.json`。已存在的配置会保留，也可传入私有配置文件的路径。复制后可重启 Xray 使其加载配置。
+
+默认配置的目标是 `www.example.com`，其中的私钥为公开示例值，客户端列表为空。启用客户端前，在宿主机换成自己的私钥、目标、Short ID 和客户端配置。
 
 已有同名 Stack 时停止，不覆盖、不重建、不删除已有资源；在 Portainer 页面管理已有 Stack。如果接口超时或等待超过 10 分钟，后台部署可能仍在进行，应先查看页面再决定下一步。Portainer 2.41 起创建可能异步执行，因此脚本轮询 Stack 状态：Active 才报告完成，Error / Inactive / 未知状态会明确报错，并核对 Portainer 保存的 YAML。Active 不代表所有容器健康检查已通过。
 

@@ -1,0 +1,23 @@
+{
+  "inbounds": [
+    {
+      "port": 9999,
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "dest": "www.example.com:443",
+          "serverNames": ["www.example.com"],
+          "privateKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+          "shortIds": [""]
+        }
+      }
+    }
+  ],
+  "outbounds": [{"protocol": "freedom"}]
+}
