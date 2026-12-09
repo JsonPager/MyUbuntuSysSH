@@ -16,7 +16,7 @@
 
 `bark.yml` 依赖外部 `mynet` 网络及其中的静态 IPv4/IPv6 地址；宿主端口绑定 `127.0.0.1:38080`，沿用模板本身的访问范围。
 
-`xray.yml` 使用外部双栈网络 `mynet`，发布 TCP `9999`。安装 Stack 后，在目标 Docker 宿主机执行 `sudo bash stacks/xray/init-config.sh`，把仓库中的 [默认 config.json](stacks/xray/default/config.json) 复制到 `/opt/dockerservice/xray_conf/config.json`。已存在的配置会保留，也可传入私有配置文件的路径。复制后可重启 Xray 使其加载配置。
+`xray.yml` 使用外部双栈网络 `mynet`，发布 TCP `9999`。通过本菜单安装后，部署脚本会用临时 BusyBox 容器将仓库中的 [默认 config.json](stacks/xray/default/config.json) 复制到所选 Docker 宿主机的 `/opt/dockerservice/xray_conf/config.json`，然后重启 Xray 以加载文件。已有配置会保留。已有同名 Xray Stack 时，可在菜单中选择只补齐配置。通过 Portainer 页面手动安装时，可以在目标宿主机执行 `sudo bash stacks/xray/init-config.sh` 复制文件。
 
 默认配置的目标是 `www.example.com`，其中的私钥为公开示例值，客户端列表为空。启用客户端前，在宿主机换成自己的私钥、目标、Short ID 和客户端配置。
 

@@ -17,6 +17,10 @@ SCRIPT = ROOT / 'deploy-portainer-stack.sh'
 TOKEN = 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoxfQ.' + secrets.token_hex(24)
 PASSWORD = ' ' + secrets.token_urlsafe(20) + ' "quoted" \\ $ end '
 YAML = 'version: "3"\nservices:\n  test:\n    image: busybox\n    command: ["echo", "a \\\"quote\\\"", "line\\nvalue"]\n'
+XRAY_YAML = (ROOT / 'stacks/xray.yml').read_text(encoding='utf-8')
+XRAY_CONFIG = (ROOT / 'stacks/xray/default/config.json').read_text(encoding='utf-8')
+XRAY_ID, COPY_ID = 'f' * 64, 'c' * 64
+DOCKER = '/api/endpoints/42/docker'
 SHA = 'a' * 40
 STATE = {}
 
@@ -33,6 +37,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def empty_reply(self, status=204):
+        self.send_response(status)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def do_GET(self):
         STATE['requests'].append(('GET', self.path))
         if self.path.startswith('/github/'):
@@ -41,9 +50,13 @@ class Handler(BaseHTTPRequestHandler):
             if '/contents/stacks?' in self.path:
                 if STATE['case'] == 'empty-templates':
                     return self.reply(200, [])
-                return self.reply(200, [{'name': 'bark.yml', 'path': 'stacks/bark.yml', 'type': 'file', 'sha': SHA, 'size': len(YAML)}])
+                name = STATE['name'] + '.yml'
+                return self.reply(200, [{'name': name, 'path': 'stacks/' + name, 'type': 'file', 'sha': SHA, 'size': len(STATE['yaml'])}])
+            if '/contents/stacks/xray/default/config.json?' in self.path:
+                config = XRAY_CONFIG.replace('9999', '1234') if STATE['case'] == 'xray-invalid' else XRAY_CONFIG
+                return self.reply(200, {'content': base64.encodebytes(config.encode()).decode()})
             if '/git/blobs/' in self.path:
-                encoded = base64.encodebytes(YAML.encode()).decode()
+                encoded = base64.encodebytes(STATE['yaml'].encode()).decode()
                 return self.reply(200, {'sha': SHA, 'encoding': 'base64', 'content': encoded})
             return self.reply(404, {})
         assert self.headers.get('Authorization') == 'Bearer ' + TOKEN, 'missing/wrong API authentication header'
@@ -65,18 +78,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'ServerVersion': '27.5.0', 'Swarm': {'LocalNodeState': 'active' if STATE['case'] == 'swarm' else 'inactive'}})
         if self.path == '/api/stacks':
             # Same name in a different environment must not block target ID 42.
-            return self.reply(200, [{'Id': 2, 'Name': 'bark', 'EndpointId': 42 if STATE['case'] == 'duplicate' else 7}])
+            return self.reply(200, [{'Id': 2, 'Name': STATE['name'], 'EndpointId': 42 if STATE['case'] in ('duplicate', 'xray-repair') else 7}])
         if self.path == '/api/stacks/88':
             STATE['polls'] += 1
             status = 4 if STATE['case'] == 'async-error' else 2 if STATE['case'] == 'inactive' else 3 if STATE['case'] == 'async' and STATE['polls'] == 1 else 1
-            return self.reply(200, {'Id': 88, 'Name': 'bark', 'EndpointId': 42, 'Status': status})
+            return self.reply(200, {'Id': 88, 'Name': STATE['name'], 'EndpointId': 42, 'Status': status})
         if self.path == '/api/stacks/88/file':
-            return self.reply(200, {'StackFileContent': YAML + ('# changed\n' if STATE['case'] == 'mismatched-file' else '')})
+            return self.reply(200, {'StackFileContent': STATE['yaml'] + ('# changed\n' if STATE['case'] == 'mismatched-file' else '')})
+        if self.path == DOCKER + '/containers/xray/json':
+            project = 'other' if STATE['case'] == 'xray-wrong-project' else 'xray'
+            return self.reply(200, {'Id': XRAY_ID, 'Config': {'Labels': {'com.docker.compose.project': project}},
+                                    'Mounts': [{'Type': 'bind', 'Source': '/opt/dockerservice/xray_conf/',
+                                                'Destination': '/usr/local/etc/xray', 'RW': True}]})
+        if self.path.startswith(DOCKER + '/images/json?filters='):
+            return self.reply(200, [] if STATE['case'] == 'xray-pull' else [{'Id': 'busybox-image'}])
         return self.reply(404, {})
 
     def do_POST(self):
         STATE['requests'].append(('POST', self.path))
-        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        length = int(self.headers.get('Content-Length', '0'))
+        payload = json.loads(self.rfile.read(length)) if length else None
         if self.path == '/api/auth':
             STATE['auth_calls'] += 1
             assert self.headers.get('Authorization') is None
@@ -88,12 +109,34 @@ class Handler(BaseHTTPRequestHandler):
             assert payload['password'] == PASSWORD, 'password spaces/quotes changed'
             return self.reply(200, {'jwt': 'invalid\nheader' if STATE['case'] == 'invalid-jwt' else TOKEN})
         assert self.headers.get('Authorization') == 'Bearer ' + TOKEN
+        if self.path == DOCKER + '/images/create?fromImage=busybox&tag=1.37.0':
+            return self.reply(200, {'status': 'downloaded'})
+        if self.path == DOCKER + '/containers/create':
+            assert payload['Image'] == 'busybox:1.37.0'
+            assert payload['Entrypoint'][:2] == ['/bin/sh', '-ec']
+            assert 'ln -T' in payload['Entrypoint'][2]
+            assert payload['Env'] == ['XRAY_DEFAULT_CONFIG=' + XRAY_CONFIG]
+            assert payload['HostConfig'] == {'Binds': ['/opt/dockerservice/xray_conf:/config'], 'NetworkMode': 'none'}
+            return self.reply(201, {'Id': COPY_ID})
+        if self.path == DOCKER + f'/containers/{COPY_ID}/start':
+            return self.empty_reply()
+        if self.path == DOCKER + f'/containers/{COPY_ID}/wait?condition=not-running':
+            code = {'xray-preserve': 10, 'xray-copy-fail': 1}.get(STATE['case'], 0)
+            return self.reply(200, {'StatusCode': code})
+        if self.path == DOCKER + f'/containers/{XRAY_ID}/restart':
+            return self.empty_reply()
         assert self.path == '/api/stacks/create/standalone/string?endpointId=42'
-        assert payload == {'Name': 'bark', 'StackFileContent': YAML, 'Env': []}, 'YAML quoting/newlines changed'
+        assert payload == {'Name': STATE['name'], 'StackFileContent': STATE['yaml'], 'Env': []}, 'YAML quoting/newlines changed'
         STATE['posts'] += 1
         if STATE['case'] == 'create-error':
             return self.reply(500, {'message': 'deployment failed'})
         return self.reply(201, {'Id': 88, 'Name': 'bark', 'EndpointId': 42, 'Status': 3 if STATE['case'] == 'async' else 1})
+
+    def do_DELETE(self):
+        STATE['requests'].append(('DELETE', self.path))
+        assert self.headers.get('Authorization') == 'Bearer ' + TOKEN
+        assert self.path == DOCKER + f'/containers/{COPY_ID}?force=true'
+        return self.empty_reply()
 
 
 server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -127,7 +170,9 @@ os.execv('/usr/bin/curl',['curl']+a)
 
     def execute(case, expect, posts, session=None, reuse=False, reauth=False):
         STATE.clear()
-        STATE.update(case=case, requests=[], polls=0, posts=0, auth_calls=0)
+        xray = case.startswith('xray-')
+        STATE.update(case=case, requests=[], polls=0, posts=0, auth_calls=0,
+                     name='xray' if xray else 'bark', yaml=XRAY_YAML if xray else YAML)
         call_log.unlink(missing_ok=True)
         master, slave = pty.openpty()
         process_env = dict(env)
@@ -144,6 +189,8 @@ os.execv('/usr/bin/curl',['curl']+a)
                  ('确认创建并部署', 'n' if case == 'cancel-deploy' else 'y')]
         if case == 'single-env':
             steps = [step for step in steps if step[0] != '请选择 [1-2']
+        if case == 'xray-repair':
+            steps[-1] = ('是否仅补齐默认配置', 'y')
         if reuse:
             steps = [step for step in steps if step[0] != 'Portainer 地址']
             if not reauth:
@@ -207,6 +254,24 @@ os.execv('/usr/bin/curl',['curl']+a)
         execute('async-error', False, 1)
         execute('inactive', False, 1)
         execute('mismatched-file', False, 1)
+        copy = ('POST', DOCKER + '/containers/create')
+        cleanup_copy = ('DELETE', DOCKER + f'/containers/{COPY_ID}?force=true')
+        restart = ('POST', DOCKER + f'/containers/{XRAY_ID}/restart')
+        execute('xray-success', True, 1)
+        assert STATE['requests'].index(('GET', '/api/stacks/88/file')) < STATE['requests'].index(copy)
+        assert STATE['requests'].index(copy) < STATE['requests'].index(restart) < STATE['requests'].index(cleanup_copy)
+        execute('xray-pull', True, 1)
+        assert ('POST', DOCKER + '/images/create?fromImage=busybox&tag=1.37.0') in STATE['requests']
+        execute('xray-repair', True, 0)
+        assert restart in STATE['requests'] and cleanup_copy in STATE['requests']
+        execute('xray-preserve', True, 1)
+        assert restart not in STATE['requests'] and cleanup_copy in STATE['requests']
+        execute('xray-copy-fail', False, 1)
+        assert restart not in STATE['requests'] and cleanup_copy in STATE['requests']
+        execute('xray-wrong-project', False, 1)
+        assert copy not in STATE['requests']
+        execute('xray-invalid', False, 0)
+        assert copy not in STATE['requests']
         with tempfile.TemporaryDirectory(prefix='sysenv-portainer-session.', dir='/run') as cache:
             cache = Path(cache)
             assert execute('cache-first', True, 1, session=cache) == 1

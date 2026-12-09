@@ -8,9 +8,11 @@ umask 077
 
 STACK_REPOSITORY='JsonPager/MyUbuntuSysSH'
 STACK_DIRECTORY='stacks'
+XRAY_COPY_IMAGE='busybox:1.37.0'
 work='' api_base='' auth_file='' stack_id='' stack_name=''
 post_started=0
 session_dir='' login_user=''
+xray_copy_container=''
 declare -a tls_options=()
 
 info() { printf '\n[提示] %s\n' "$*"; }
@@ -22,6 +24,16 @@ confirm() {
 }
 cleanup() {
     unset login_password
+    if [[ -n $xray_copy_container ]]; then
+        local status
+        status=$(curl --silent --show-error --connect-timeout 5 --max-time 10 --proto '=http,https' \
+            --request DELETE --header "@$auth_file" --output /dev/null --write-out '%{http_code}' \
+            "${tls_options[@]}" "$api_base/api/endpoints/$environment_id/docker/containers/$xray_copy_container?force=true") || status=''
+        case $status in
+            204|404) ;;
+            *) info "临时配置复制容器清理失败，请在 Portainer 检查容器 $xray_copy_container。" ;;
+        esac
+    fi
     [[ -z $work ]] || rm -rf -- "$work"
 }
 interrupted() {
@@ -106,6 +118,7 @@ api_request() {
         die '无法完成 Portainer 请求，请检查地址、网络及 HTTPS 证书。'
     fi
     case $status in
+        204) return 0 ;;
         2??) ;;
         401|403)
             discard_cached_login
@@ -264,8 +277,80 @@ assert_stack_absent() {
     if jq -e --arg name "$stack_name" --argjson endpoint "$environment_id" '
         any(.[]; .Name == $name and ((.EndpointId // .EndpointID) == $endpoint))
     ' "$work/existing-stacks.json" >/dev/null; then
+        if [[ $template_path == "$STACK_DIRECTORY/xray.yml" ]]; then
+            confirm '目标环境已有同名 Xray Stack，是否仅补齐默认配置？' || exit 0
+            fetch_xray_config
+            copy_xray_config
+            exit 0
+        fi
         die '目标环境已有同名 Stack，请到 Portainer 页面编辑和重建；本脚本不会覆盖。'
     fi
+}
+
+fetch_xray_config() {
+    github_get "https://api.github.com/repos/$STACK_REPOSITORY/contents/$STACK_DIRECTORY/xray/default/config.json?ref=main" "$work/xray-blob.json"
+    jq -ej '.content | gsub("[\r\n]"; "") | @base64d' "$work/xray-blob.json" > "$work/xray-config.json" ||
+        die 'Xray 默认配置解码失败。'
+    jq -e '.inbounds[0] | .port == 9999 and .protocol == "vless"' "$work/xray-config.json" >/dev/null ||
+        die 'GitHub 上的 Xray 默认配置与容器端口不匹配。'
+}
+
+copy_xray_config() {
+    local docker_api="/endpoints/$environment_id/docker" container_id filter copy_command copy_status
+    local host_dir='/opt/dockerservice/xray_conf' container_dir='/usr/local/etc/xray'
+
+    api_request GET "$docker_api/containers/xray/json" "$work/xray-container.json"
+    container_id=$(jq -er --arg stack "$stack_name" --arg source "$host_dir" --arg target "$container_dir" '
+        select(.Config.Labels["com.docker.compose.project"] == $stack) |
+        select(any(.Mounts[]; .Type == "bind" and (.Source | sub("/$"; "")) == $source and .Destination == $target and .RW)) |
+        .Id | select(type == "string" and test("^[a-f0-9]{64}$"))
+    ' "$work/xray-container.json") || die 'Xray 容器与所选 Stack 或配置挂载路径不匹配。'
+
+    filter=$(jq -nr --arg image "$XRAY_COPY_IMAGE" '{reference:[$image]} | tojson | @uri')
+    api_request GET "$docker_api/images/json?filters=$filter" "$work/xray-images.json"
+    if ! jq -e 'length > 0' "$work/xray-images.json" >/dev/null; then
+        info "目标 Docker 正在拉取用于复制文件的临时镜像 $XRAY_COPY_IMAGE。"
+        api_request POST "$docker_api/images/create?fromImage=busybox&tag=${XRAY_COPY_IMAGE#*:}" "$work/xray-pull.json" '' 120
+        jq -es 'length > 0 and all(.[]; type == "object" and (.error == null) and (.errorDetail == null))' \
+            "$work/xray-pull.json" >/dev/null || die '无法拉取复制配置所需的 BusyBox 镜像。'
+    fi
+
+    # 临时容器只挂载目标配置目录，使用硬链接原子地创建文件。
+    copy_command=$(cat <<'COPY'
+config=/config/config.json
+if [ -f "$config" ] && [ -s "$config" ]; then exit 10; fi
+if [ -e "$config" ] || [ -L "$config" ]; then exit 1; fi
+umask 077
+temp=$(mktemp /config/.config.json.XXXXXXXX)
+trap 'rm -f -- "$temp"' EXIT
+printf '%s' "$XRAY_DEFAULT_CONFIG" > "$temp"
+chown 65532 "$temp"
+if ! ln -T "$temp" "$config"; then
+    if [ -f "$config" ] && [ -s "$config" ]; then exit 10; fi
+    exit 1
+fi
+COPY
+)
+    jq -n --arg image "$XRAY_COPY_IMAGE" --arg command "$copy_command" --arg mount "$host_dir:/config" \
+        --rawfile config "$work/xray-config.json" '
+        {Image: $image, User: "0:0", Entrypoint: ["/bin/sh", "-ec", $command], Cmd: [],
+         Env: ["XRAY_DEFAULT_CONFIG=" + $config], HostConfig: {Binds: [$mount], NetworkMode: "none"}}
+    ' > "$work/xray-copy.json"
+    api_request POST "$docker_api/containers/create" "$work/xray-copy-container.json" "$work/xray-copy.json"
+    xray_copy_container=$(jq -er '.Id | select(type == "string" and test("^[a-f0-9]{64}$"))' "$work/xray-copy-container.json") ||
+        die '未取得临时复制容器 ID。'
+    api_request POST "$docker_api/containers/$xray_copy_container/start" "$work/xray-copy-start.json"
+    api_request POST "$docker_api/containers/$xray_copy_container/wait?condition=not-running" "$work/xray-copy-wait.json"
+    copy_status=$(jq -er 'select((.Error.Message // "") == "") | .StatusCode | numbers' "$work/xray-copy-wait.json") ||
+        die '无法确认 Xray 配置复制结果。'
+    case $copy_status in
+        0)
+            info "已复制默认配置到目标宿主机 $host_dir/config.json。"
+            api_request POST "$docker_api/containers/$container_id/restart" "$work/xray-restart.json"
+            info '已重启 Xray 以加载配置。' ;;
+        10) info "已保留目标宿主机现有配置 $host_dir/config.json。" ;;
+        *) die "Xray 配置复制失败，请检查目标宿主机上的 $host_dir/config.json。" ;;
+    esac
 }
 
 wait_for_deployment() {
@@ -303,7 +388,7 @@ main() {
     select_template || exit 0
     printf '\n========== 模板内容：%s ==========\n' "$template_path"
     cat -- "$work/compose.yml"
-    info '该入口按单文件 Compose 创建，可在 Portainer 的 Editor 中编辑。模板依赖的外部网络、路径和环境变量需在目标环境准备。'
+    info '该入口按单文件 Compose 创建，可在 Portainer 的 Editor 中编辑。模板依赖的外部网络和环境变量需在目标环境准备。'
     read -r -p "Stack 名称 [$default_stack]：" stack_name || exit 0
     stack_name=${stack_name:-$default_stack}
     [[ $stack_name =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || die 'Stack 名称需以小写字母或数字开头，只含小写字母、数字、下划线或连字符，最多 63 字符。'
@@ -313,6 +398,9 @@ main() {
     info "模板：$STACK_REPOSITORY/$template_path（blob $template_sha）"
     info "目标：$api_base；环境：$environment_name（ID=$environment_id）；Stack：$stack_name"
     confirm '确认创建并部署此 Stack？' || exit 0
+    if [[ $template_path == "$STACK_DIRECTORY/xray.yml" ]]; then
+        fetch_xray_config
+    fi
     jq -n --arg name "$stack_name" --rawfile compose "$work/compose.yml" \
         '{Name: $name, StackFileContent: $compose, Env: []}' > "$work/create.json"
     post_started=1
@@ -326,6 +414,9 @@ main() {
     cmp -s "$work/compose.yml" "$work/stored.yml" || die 'Portainer 保存的 YAML 与模板不一致，请到页面核查。'
     post_started=0
     info "Portainer 报告部署完成：$stack_name（ID=$stack_id），YAML 已核对保存。"
+    if [[ $template_path == "$STACK_DIRECTORY/xray.yml" ]]; then
+        copy_xray_config
+    fi
     info '请打开 Portainer → Stacks → 对应 Stack → Editor，查看或修改后重新部署；容器运行及健康状态请在页面确认。'
 }
 
