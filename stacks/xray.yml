@@ -1,6 +1,68 @@
 version: "3"
 services:
+  xray-init:
+    image: alpine/openssl:3.5.10
+    user: "0:0"
+    network_mode: none
+    volumes:
+      - /opt/dockerservice/xray_conf/:/usr/local/etc/xray
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        set -o pipefail
+        config=/usr/local/etc/xray/config.json
+        if [ -f "$$config" ] && [ -s "$$config" ]; then
+          echo '已保留现有 Xray 配置。'
+          exit 0
+        fi
+        if [ -e "$$config" ] || [ -L "$$config" ]; then
+          echo 'Xray 配置为空或不是普通文件，请检查 config.json。' >&2
+          exit 1
+        fi
+
+        umask 077
+        temp_file=$$(mktemp "$$config.XXXXXXXX")
+        trap 'rm -f -- "$$temp_file"' EXIT
+        # OpenSSL 的 X25519 PKCS#8 DER 末尾是 32 字节原始私钥。
+        private_key=$$(openssl genpkey -algorithm X25519 -outform DER |
+          tail -c 32 | openssl base64 -A | tr '/+' '_-' | tr -d '=')
+        read -r client_id < /proc/sys/kernel/random/uuid
+        short_id=$$(openssl rand -hex 8)
+        cat > "$$temp_file" <<EOF
+        {
+          "inbounds": [{
+            "port": 9999,
+            "protocol": "vless",
+            "settings": {
+              "clients": [{"id": "$$client_id", "flow": "xtls-rprx-vision"}],
+              "decryption": "none"
+            },
+            "streamSettings": {
+              "network": "tcp",
+              "security": "reality",
+              "realitySettings": {
+                "dest": "www.example.com:443",
+                "serverNames": ["www.example.com"],
+                "privateKey": "$$private_key",
+                "shortIds": ["$$short_id"]
+              }
+            }
+          }],
+          "outbounds": [{"protocol": "freedom"}]
+        }
+        EOF
+        chown 65532 "$$temp_file"
+        if ln -T "$$temp_file" "$$config"; then
+          echo '已生成默认 Xray 配置 config.json。'
+        elif [ ! -f "$$config" ] || [ ! -s "$$config" ]; then
+          exit 1
+        fi
+    command: []
   xray:
+    depends_on:
+      xray-init:
+        condition: service_completed_successfully
     restart: always
     privileged: true
     stdin_open: true
